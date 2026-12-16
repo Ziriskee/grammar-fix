@@ -1,0 +1,45 @@
+{
+  "version": "0.2.0",
+  "setupDate": "2026-12-14",
+  "languages": [
+    "node",
+    "rust"
+  ],
+  "framework": "react",
+  "packageManager": "npm",
+  "agents": [
+    "backend-developer",
+    "frontend-developer",
+    "fullstack-developer",
+    "websocket-engineer",
+    "typescript-pro",
+    "javascript-pro",
+    "rust-engineer",
+    "react-specialist",
+    "vue-expert",
+    "angular-architect",
+    "nextjs-developer",
+    "devops-engineer",
+    "code-reviewer",
+    "performance-engineer",
+    "build-engineer",
+    "cli-developer",
+    "dependency-manager",
+    "git-workflow-manager",
+    "test-writer",
+    "embedded-systems",
+    "mobile-developer",
+    "docs-writer",
+    "refactorer",
+    "mobile-app-developer"
+  ],
+  "skills": [
+    "git-release",
+    "test-patterns",
+    "dependency-audit",
+    "changelog-generate",
+    "ci-pipeline"
+  ],
+  "modelStrategy": "mixed",
+  "mcp": []
+}
