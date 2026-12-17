@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "popup",
+  "description": "Capability for the popup window. It only listens for correction-updated events from Rust; it needs no store, global-shortcut, or autostart access.",
+  "windows": ["popup"],
+  "permissions": [
+    "core:event:default"
+  ]
+}

@@ -1,4 +1,161 @@
+use crate::settings::{Severity, is_valid_endpoint, is_valid_language};
 use serde::Deserialize;
+use std::sync::OnceLock;
+
+/// Built-in LanguageTool check endpoint, used when the persisted
+/// `endpoint` setting is empty.
+pub const DEFAULT_ENDPOINT: &str = "https://api.languagetool.org/v2/check";
+
+/// Language sent when the persisted `language` setting is empty.
+const DEFAULT_LANGUAGE: &str = "en-US";
+
+/// Resolve the endpoint to POST to: the trimmed custom `endpoint`, or
+/// [`DEFAULT_ENDPOINT`] when it is empty/whitespace **or invalid** (see
+/// [`crate::settings::is_valid_endpoint`]). Defense in depth: settings are
+/// sanitized on load/save, but a provider built any other way still cannot
+/// be pointed at a credential-bearing or cleartext-remote URL.
+fn resolve_endpoint(endpoint: &str) -> &str {
+    let endpoint = endpoint.trim();
+    if endpoint.is_empty() || !is_valid_endpoint(endpoint) {
+        DEFAULT_ENDPOINT
+    } else {
+        endpoint
+    }
+}
+
+/// Resolve the language to send: the trimmed `language`, or
+/// [`DEFAULT_LANGUAGE`] when it is empty/whitespace or invalid.
+fn effective_language(language: &str) -> &str {
+    let language = language.trim();
+    if is_valid_language(language) {
+        language
+    } else {
+        DEFAULT_LANGUAGE
+    }
+}
+
+/// Shared HTTP agent for all checks, so TCP/TLS connections are pooled
+/// across captures (ureq pools by origin, so custom endpoints still work).
+///
+/// Redirects are disabled: LanguageTool never legitimately redirects a
+/// POST, and following one could forward the text and API key to a second
+/// host.
+fn http_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(LT_CONNECT_TIMEOUT)
+            .timeout(LT_REQUEST_TIMEOUT)
+            .redirects(0)
+            .build()
+    })
+}
+
+/// Build the `application/x-www-form-urlencoded` fields for a check request.
+///
+/// Field order (and therefore the encoded body) for the default settings is
+/// identical to the historical hard-coded request: `text`, `language`,
+/// `level=picky`. With [`Severity::Standard`] the `level` field is omitted
+/// entirely. `apiKey` is appended only when `api_key` is non-empty.
+fn build_form_fields<'a>(
+    text: &'a str,
+    language: &'a str,
+    severity: Severity,
+    api_key: &'a str,
+) -> Vec<(&'a str, &'a str)> {
+    let mut fields = vec![("text", text), ("language", effective_language(language))];
+    if severity == Severity::Picky {
+        fields.push(("level", severity.as_str()));
+    }
+    let api_key = api_key.trim();
+    if !api_key.is_empty() {
+        fields.push(("apiKey", api_key));
+    }
+    fields
+}
+
+/// User-facing message for an HTTP error status from the check endpoint.
+///
+/// Actionable statuses get actionable text (a bad key and a rate limit are
+/// both fixable in Settings / by waiting); anything else surfaces the HTTP
+/// code. The endpoint, form fields, and response body are never included.
+fn status_error_message(code: u16) -> String {
+    match code {
+        401 | 403 => format!(
+            "LanguageTool API failed: invalid API key (HTTP {code}) — check the API key in Settings"
+        ),
+        429 => format!("LanguageTool API failed: rate limited — try again shortly (HTTP {code})"),
+        _ => format!("LanguageTool API failed with HTTP {code}"),
+    }
+}
+
+/// LanguageTool cloud provider: POSTs to an `api.languagetool.org/v2/check`-
+/// compatible endpoint (the built-in one by default) and applies the
+/// returned matches.
+///
+/// Deliberately has no derived `Debug`: it holds the API key, which must
+/// never appear in logs.
+pub struct LanguageToolProvider {
+    api_key: String,
+    endpoint: String,
+    severity: Severity,
+    language: String,
+}
+
+impl LanguageToolProvider {
+    /// Create a provider from the persisted settings values. An empty
+    /// `endpoint` selects [`DEFAULT_ENDPOINT`]; an empty `api_key` sends no
+    /// `apiKey` field.
+    pub fn new(api_key: String, endpoint: String, severity: Severity, language: String) -> Self {
+        Self {
+            api_key,
+            endpoint,
+            severity,
+            language,
+        }
+    }
+
+    /// The URL check requests will be POSTed to.
+    pub(crate) fn endpoint(&self) -> &str {
+        resolve_endpoint(&self.endpoint)
+    }
+
+    /// The form fields a check of `text` will send.
+    pub(crate) fn form_fields<'a>(&'a self, text: &'a str) -> Vec<(&'a str, &'a str)> {
+        build_form_fields(text, &self.language, self.severity, &self.api_key)
+    }
+
+    /// POST `text` to the configured endpoint and return it corrected.
+    pub fn check_and_correct(&self, text: &str) -> Result<String, String> {
+        // Explicit timeouts (see `http_agent`): ureq's default agent bounds
+        // the connect phase but leaves reads unbounded, so a hung
+        // LanguageTool could block forever.
+        //
+        // NOTE: neither the endpoint nor the form fields (which may carry
+        // the API key) are ever included in error messages below.
+        let form = self.form_fields(text);
+        let resp = http_agent()
+            .post(self.endpoint())
+            .send_form(&form)
+            .map_err(|e| match &e {
+                ureq::Error::Status(code, _) => status_error_message(*code),
+                _ if is_timeout(&e) => format!(
+                    "LanguageTool API timed out (connect {LT_CONNECT_TIMEOUT:?}, overall {LT_REQUEST_TIMEOUT:?}): {e}"
+                ),
+                _ => format!("LanguageTool API failed: {e}"),
+            })?;
+
+        let lt_resp: LTResponse = resp.into_json().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                format!("LanguageTool API timed out reading response ({LT_REQUEST_TIMEOUT:?}): {e}")
+            } else {
+                format!("Failed to parse LanguageTool JSON: {e}")
+            }
+        })?;
+
+        Ok(apply_matches(text, lt_resp.matches))
+    }
+}
 
 #[derive(Deserialize)]
 struct LTResponse {
@@ -119,9 +276,9 @@ fn apply_matches(text: &str, mut matches: Vec<LTMatch>) -> String {
     corrected
 }
 
-/// Socket connect timeout for [`check_and_correct`].
+/// Socket connect timeout for a check request.
 const LT_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-/// Overall request timeout (DNS + connect + send + read) for [`check_and_correct`].
+/// Overall request timeout (DNS + connect + send + read) for a check request.
 const LT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Whether a piece of error text looks like a timeout.
@@ -135,7 +292,7 @@ fn is_timeout_text(s: &str) -> bool {
 }
 
 /// Whether `err` represents a timeout (as opposed to, say, an HTTP status or
-/// DNS failure), so [`check_and_correct`] can log it distinctly.
+/// DNS failure), so the caller can log it distinctly.
 fn is_timeout(err: &ureq::Error) -> bool {
     let ureq::Error::Transport(transport) = err else {
         return false;
@@ -154,42 +311,6 @@ fn is_timeout(err: &ureq::Error) -> bool {
         Some(msg) if is_timeout_text(msg) => true,
         _ => is_timeout_text(&err.to_string()),
     }
-}
-
-pub fn check_and_correct(text: &str) -> Result<String, String> {
-    // Explicit timeouts: ureq's default agent bounds the connect phase but
-    // leaves reads unbounded, so a hung LanguageTool could block forever.
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(LT_CONNECT_TIMEOUT)
-        .timeout(LT_REQUEST_TIMEOUT)
-        .build();
-
-    let resp = agent
-        .post("https://api.languagetool.org/v2/check")
-        .send_form(&[
-            ("text", text),
-            ("language", "en-US"),
-            ("level", "picky"),
-        ])
-        .map_err(|e| {
-            if is_timeout(&e) {
-                format!(
-                    "LanguageTool API timed out (connect {LT_CONNECT_TIMEOUT:?}, overall {LT_REQUEST_TIMEOUT:?}): {e}"
-                )
-            } else {
-                format!("LanguageTool API failed: {e}")
-            }
-        })?;
-
-    let lt_resp: LTResponse = resp.into_json().map_err(|e| {
-        if e.kind() == std::io::ErrorKind::TimedOut {
-            format!("LanguageTool API timed out reading response ({LT_REQUEST_TIMEOUT:?}): {e}")
-        } else {
-            format!("Failed to parse LanguageTool JSON: {e}")
-        }
-    })?;
-
-    Ok(apply_matches(text, lt_resp.matches))
 }
 
 #[cfg(test)]
@@ -320,5 +441,107 @@ mod tests {
     fn empty_matches_and_zero_length_insertion() {
         assert_eq!(apply_matches("héllo 😀", vec![]), "héllo 😀");
         assert_eq!(apply_matches("ac", vec![m(1, 0, "b")]), "abc");
+    }
+
+    #[test]
+    fn default_request_fields_are_identical_to_the_historical_request() {
+        // Byte-identical default: text, language=en-US, level=picky, no apiKey.
+        assert_eq!(
+            build_form_fields("helo", "en-US", Severity::Picky, ""),
+            vec![("text", "helo"), ("language", "en-US"), ("level", "picky"),]
+        );
+    }
+
+    #[test]
+    fn standard_severity_omits_the_level_field_entirely() {
+        assert_eq!(
+            build_form_fields("helo", "en-US", Severity::Standard, ""),
+            vec![("text", "helo"), ("language", "en-US")]
+        );
+    }
+
+    #[test]
+    fn api_key_field_is_sent_only_when_non_empty() {
+        assert_eq!(
+            build_form_fields("helo", "en-US", Severity::Picky, "key-123"),
+            vec![
+                ("text", "helo"),
+                ("language", "en-US"),
+                ("level", "picky"),
+                ("apiKey", "key-123"),
+            ]
+        );
+        // Whitespace-only counts as empty and is omitted.
+        assert!(
+            !build_form_fields("helo", "en-US", Severity::Picky, "  ")
+                .iter()
+                .any(|(name, _)| *name == "apiKey")
+        );
+    }
+
+    #[test]
+    fn language_is_passed_through_and_empty_falls_back_to_en_us() {
+        assert_eq!(
+            build_form_fields("hallo", "de-DE", Severity::Picky, ""),
+            vec![("text", "hallo"), ("language", "de-DE"), ("level", "picky"),]
+        );
+        assert_eq!(
+            build_form_fields("helo", "", Severity::Picky, ""),
+            vec![("text", "helo"), ("language", "en-US"), ("level", "picky"),]
+        );
+    }
+
+    #[test]
+    fn endpoint_resolution_defaults_and_trims() {
+        assert_eq!(resolve_endpoint(""), DEFAULT_ENDPOINT);
+        assert_eq!(resolve_endpoint("   "), DEFAULT_ENDPOINT);
+        assert_eq!(
+            resolve_endpoint(" https://example.com/v2/check "),
+            "https://example.com/v2/check"
+        );
+        // Loopback HTTP (self-hosted) is preserved...
+        assert_eq!(
+            resolve_endpoint("http://localhost:8010/v2/check"),
+            "http://localhost:8010/v2/check"
+        );
+        // ...but remote plain-HTTP and userinfo-bearing URLs fall back to
+        // the built-in endpoint (capture-time defense in depth).
+        assert_eq!(
+            resolve_endpoint("http://example.com/v2/check"),
+            DEFAULT_ENDPOINT
+        );
+        assert_eq!(
+            resolve_endpoint("https://user:pass@example.com/v2/check"),
+            DEFAULT_ENDPOINT
+        );
+    }
+
+    #[test]
+    fn http_status_messages_are_distinct_and_actionable() {
+        assert!(status_error_message(401).contains("invalid API key"));
+        assert!(status_error_message(403).contains("invalid API key"));
+        assert!(status_error_message(429).contains("rate limited"));
+        assert!(status_error_message(429).contains("try again shortly"));
+        assert!(status_error_message(500).contains("500"));
+        assert!(status_error_message(302).contains("302"));
+    }
+
+    #[test]
+    fn provider_uses_custom_endpoint_and_fields() {
+        let provider = LanguageToolProvider::new(
+            "key-123".to_string(),
+            "https://example.com/v2/check".to_string(),
+            Severity::Standard,
+            "es-ES".to_string(),
+        );
+        assert_eq!(provider.endpoint(), "https://example.com/v2/check");
+        assert_eq!(
+            provider.form_fields("hola"),
+            vec![
+                ("text", "hola"),
+                ("language", "es-ES"),
+                ("apiKey", "key-123"),
+            ]
+        );
     }
 }

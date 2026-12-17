@@ -1,11 +1,13 @@
 mod chord;
 mod languagetool;
+mod provider;
 mod settings;
 
 use arboard::Clipboard;
 use chord::{ChordKey, EnigoInjector, send_chord};
 use enigo::{Enigo, Mouse, Settings as EnigoSettings};
-use settings::HotkeySettings;
+use provider::GrammarEngine;
+use settings::{AppSettings, AppSettingsView, Severity};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::{thread, time::Duration};
@@ -342,8 +344,10 @@ fn handle_capture(app: &AppHandle) {
         let _ = write_clipboard_text(text);
     }
 
-    // Check grammar
-    let corrected_text = match languagetool::check_and_correct(&captured_text) {
+    // Check grammar with the engine selected by the current settings
+    // (loaded per capture, so settings changes apply without a restart).
+    let engine = GrammarEngine::from_settings(settings::load(app));
+    let corrected_text = match engine.check_and_correct(&captured_text) {
         Ok(text) => text,
         Err(e) => {
             eprintln!("grammar check failed: {e}");
@@ -450,7 +454,10 @@ fn register_shortcuts(app: &AppHandle) -> Result<(), String> {
                 "stored capture shortcut {:?} is unusable ({e}); falling back to default",
                 persisted.capture
             );
-            let fallback = HotkeySettings::default();
+            // Heal only the shortcut; preserve the other persisted settings
+            // (API key, endpoint, severity, language).
+            let mut fallback = persisted.clone();
+            fallback.capture = AppSettings::default().capture;
             let shortcut = parse_shortcut(&fallback.capture)?;
             // Best-effort heal: registration below is the real guarantee; if
             // persisting fails we'll simply fall back again next launch.
@@ -531,25 +538,46 @@ fn apply_correction_and_paste(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Return the settings for the frontend. The API key is **never** sent to
+/// JS: the view carries only `api_key_set` (see [`AppSettingsView`]).
 #[tauri::command]
-fn get_hotkey_settings(app: AppHandle) -> HotkeySettings {
-    settings::load(&app)
+fn get_hotkey_settings(app: AppHandle) -> AppSettingsView {
+    AppSettingsView::from_settings(&settings::load(&app))
 }
 
+/// Persist settings submitted from the settings UI and re-register the
+/// capture shortcut if it changed.
+///
+/// `api_key` is tri-state: `None` keeps the stored key (the UI never
+/// receives it, so an untouched password field must not clear it),
+/// `Some("")` clears it, `Some(k)` replaces it. All validation (shortcut,
+/// severity, endpoint, language) happens before any side effect — see
+/// [`settings::apply_draft`] — and error messages never echo the API key
+/// or the endpoint.
 #[tauri::command]
-fn update_hotkey_settings(app: AppHandle, capture: String) -> Result<(), String> {
+fn update_hotkey_settings(
+    app: AppHandle,
+    capture: String,
+    api_key: Option<String>,
+    endpoint: String,
+    severity: String,
+    language: String,
+) -> Result<(), String> {
     let manager = app.global_shortcut();
     let previous = settings::load(&app);
 
-    // 1. Validate BEFORE any side effect: an invalid string is rejected
-    //    here, with the old shortcut still registered and nothing persisted.
+    // 1. Validate BEFORE any side effect: invalid values are rejected here,
+    //    with the old shortcut still registered and nothing persisted.
     let new_shortcut = parse_shortcut(&capture)?;
+    let severity = Severity::parse(&severity)?;
+    let new_settings =
+        settings::apply_draft(&previous, capture, api_key, endpoint, severity, language)?;
     let previous_shortcut = parse_shortcut(&previous.capture).ok();
 
     // Unchanged shortcut (possibly a different spelling of the same keys):
     // it is already registered with the handler, so just persist it.
     if previous_shortcut == Some(new_shortcut) {
-        return settings::save(&app, &HotkeySettings { capture });
+        return settings::save(&app, &new_settings);
     }
 
     // 2. Register the new shortcut BEFORE unregistering the old one, so at
@@ -563,7 +591,7 @@ fn update_hotkey_settings(app: AppHandle, capture: String) -> Result<(), String>
     // 3. Persist only once the new shortcut is live. On failure, roll back:
     //    unregister the new shortcut (the old one is still registered — it
     //    hasn't been removed yet) and best-effort restore the old setting.
-    if let Err(e) = settings::save(&app, &HotkeySettings { capture }) {
+    if let Err(e) = settings::save(&app, &new_settings) {
         if let Err(unreg_err) = manager.unregister(new_shortcut) {
             eprintln!("rollback: failed to unregister new shortcut: {unreg_err}");
         }
