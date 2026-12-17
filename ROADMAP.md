@@ -31,11 +31,11 @@ Feature/phase tracking. The full capability inventory (FEATURES.md) is written a
 
 ### Phase 6 — Architecture, settings & polish
 - [x] N8 first within this phase if not already done (moved to Phase 5)
-- [ ] 6.1 — Provider abstraction (LanguageTool cloud ↔ future local engine)
-- [ ] N1 — API key / custom endpoint setting (rate-limit escape hatch)
-- [ ] N2 — Severity setting (picky ↔ standard; removes hard-coded `level: "picky"`)
-- [ ] N3 — Language quick-select (en-US/en-GB/…)
-- [ ] 6.2 — Windows-only `cfg` gating (cross-platform prep)
+- [x] 6.1 — Provider abstraction (LanguageTool cloud ↔ future local engine)
+- [x] N1 — API key / custom endpoint setting (rate-limit escape hatch)
+- [x] N2 — Severity setting (picky ↔ standard; removes hard-coded `level: "picky"`)
+- [x] N3 — Language quick-select (en-US/en-GB/…)
+- [x] 6.2 — Windows-only `cfg` gating (cross-platform prep)
 - [ ] 6.3 — Release packaging (MSI/NSIS)
 - [ ] N4 — Enter-to-paste (popup focuses button; keyboard-only flow; removes focus flash)
 - [ ] N6 — Per-monitor DPI popup positioning fix

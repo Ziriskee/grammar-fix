@@ -40,7 +40,7 @@ Grammar checkers live inside browsers and word processors. **grammar-fix lives o
 flowchart LR
     A["Select text<br/>in any app"] -->|"Ctrl+Alt+F"| B["Synthetic Ctrl+C<br/>captures the selection"]
     B --> C["Original clipboard<br/>contents restored"]
-    C --> D["LanguageTool API<br/>HTTPS · en-US · picky"]
+    C --> D["Grammar check<br/>HTTPS · configured<br/>endpoint/language/severity"]
     D --> E{"Corrections<br/>found?"}
     E -->|"yes"| F["Popup near your cursor<br/>original struck through,<br/>changes highlighted"]
     E -->|"no"| G["Short notice —<br/>nothing to paste"]
@@ -50,7 +50,7 @@ flowchart LR
 In detail:
 
 1. **Capture** — you press the global hotkey. grammar-fix synthesizes <kbd>Ctrl</kbd>+<kbd>C</kbd> to copy whatever you have selected, then **immediately restores your previous clipboard contents** — the captured text never lingers on your clipboard.
-2. **Check** — the text is sent over HTTPS to the public [LanguageTool](https://languagetool.org) API (`en-US`, picky level) for grammar, spelling, and style analysis.
+2. **Check** — the text is sent over HTTPS to [LanguageTool](https://languagetool.org) for grammar, spelling, and style analysis — by default the public API with `en-US` at picky level; the endpoint, language, and severity are all configurable in Settings.
 3. **Review** — a popup appears near your mouse cursor: your original text struck through, the corrected text with every changed or inserted word highlighted in green. Changed your mind? Dismiss it with <kbd>Esc</kbd>, a click elsewhere, or let it time out.
 4. **Paste** — **Paste Correction** returns focus to the app you selected from and sends <kbd>Ctrl</kbd>+<kbd>V</kbd>, so the fix lands exactly where your selection was.
 
@@ -120,6 +120,10 @@ Open Settings from the tray menu (**Open Settings**) or launch the app directly:
 | Setting | Description |
 |---|---|
 | **Capture Text Shortcut** | Record a new global hotkey, then *Save & Apply*. Invalid shortcuts are rejected without losing your current one. |
+| **LanguageTool API Key** | Optional — raises the free API's rate limits. Stored only in your local `settings.json`; leave blank to use the public API without a key. |
+| **Custom Endpoint** | Optional — point checks at a self-hosted or alternative LanguageTool `/v2/check` server. Blank = the public API. |
+| **Severity** | *Picky* (default) adds extra style rules; *Standard* uses LanguageTool's default mode with fewer false positives. |
+| **Language** | Language to check against — e.g. `en-US`, `en-GB`, `de-DE`, `fr-FR`, `es-ES`, `pt-BR`, and more. |
 | **Launch at startup** | Start grammar-fix automatically when you log in (stored in `HKCU\...\CurrentVersion\Run`). |
 
 Closing the Settings window hides it to the tray — the app keeps running. Quit via the tray menu.
@@ -130,7 +134,9 @@ Settings are stored locally at `%APPDATA%\com.grammarfix.app\settings.json`.
 
 > **The only data grammar-fix ever sends is the text you selected and asked it to check.**
 
-- 📤 Captured text goes to **`api.languagetool.org`** (the public LanguageTool API) over HTTPS. Don't capture text you wouldn't send to that service.
+- 📤 Captured text goes to **the endpoint configured in Settings** — by default `api.languagetool.org` (the public LanguageTool API) over HTTPS. Don't capture text you wouldn't send to that service.
+- 🌐 **Custom endpoints:** if you set one, your selected text (and API key, if set) is sent to *that* server instead — grammar-fix can't verify its logging or retention, so only use one you trust over HTTPS. A self-hosted server keeps text off the public API entirely.
+- 🔑 **API keys** are stored **unencrypted** in your local `settings.json` — don't share that file. The key is never sent anywhere except the configured endpoint, and never appears in logs.
 - 🚫 **No telemetry, no analytics, no crash reporting, no accounts.**
 - 📋 Your clipboard is restored **before** the network request even starts — captured text doesn't sit on your clipboard while the check runs, and non-text clipboard content (images, files) is never cleared.
 - 💾 Settings live in a local JSON file on your machine. Nothing else is stored.
@@ -141,7 +147,7 @@ Settings are stored locally at `%APPDATA%\com.grammarfix.app\settings.json`.
 |---|---|---|
 | Desktop shell | [Tauri 2](https://tauri.app) (Rust) | Tiny binaries, native speed, web-based UI |
 | UI | [React 19](https://react.dev) + TypeScript (strict) + [Vite](https://vite.dev) | Fast dev loop, type-safe UI |
-| Grammar engine | [LanguageTool public API](https://languagetool.org) | Mature, multilingual grammar checking |
+| Grammar engine | Provider abstraction — [LanguageTool](https://languagetool.org) (public API or custom endpoint) | Swappable engine, mature multilingual checking |
 | Global hotkey | `tauri-plugin-global-shortcut` | Register/re-register accelerators at runtime |
 | Synthetic input | [`enigo`](https://github.com/enigo-rs/enigo) | Simulates <kbd>Ctrl</kbd>+<kbd>C</kbd>/<kbd>V</kbd> across apps |
 | Clipboard | [`arboard`](https://github.com/1Password/arboard) | Cross-platform clipboard read/write |
@@ -177,8 +183,9 @@ grammar-fix/
 ├── src-tauri/                # Rust core
 │   └── src/
 │       ├── lib.rs            #   app setup, capture/paste pipeline, tray, close-to-tray
-│       ├── languagetool.rs   #   API client + UTF-16-safe correction application
-│       ├── settings.rs       #   persisted hotkey settings
+│       ├── provider.rs       #   GrammarEngine enum — swappable grammar engine seam
+│       ├── languagetool.rs   #   LanguageTool client + UTF-16-safe correction application
+│       ├── settings.rs       #   persisted app settings (hotkey, key, endpoint, severity, language)
 │       └── chord.rs          #   safe hotkey release before synthetic Ctrl+C
 ├── docs/popup-demo.png       # screenshot used above
 ├── .github/workflows/ci.yml  # CI
