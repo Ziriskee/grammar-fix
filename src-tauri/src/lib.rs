@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::{thread, time::Duration};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Listener, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutEvent, ShortcutState};
 
 #[cfg(windows)]
@@ -55,6 +55,13 @@ struct CaptureInner {
     /// [`finish_paste`] (two-phase paste, N13): a capture arriving during
     /// the feedback beat must not redirect a pending paste.
     paste_target: Option<isize>,
+    /// Top-left corner (physical px) the popup was last anchored at, kept so
+    /// a display-scale change can re-assert it after Windows moves the
+    /// window (N6: Tao's `WM_DPICHANGED` handler applies its own
+    /// `SetWindowPos` after emitting `ScaleFactorChanged`, which would
+    /// otherwise leave the popup away from the cursor). See
+    /// [`reapply_popup_position`].
+    popup_target: Option<tauri::PhysicalPosition<i32>>,
 }
 
 impl Default for CaptureState {
@@ -66,6 +73,7 @@ impl Default for CaptureState {
                 error: None,
                 target_window: None,
                 paste_target: None,
+                popup_target: None,
             }),
             capture_in_progress: Arc::new(AtomicBool::new(false)),
         }
@@ -237,26 +245,148 @@ fn popup_window_handle(_app: &AppHandle) -> Option<isize> {
     None
 }
 
+/// Vertical gap (physical px) between the cursor and the popup's top edge.
+const POPUP_CURSOR_OFFSET_Y: i32 = 20;
+
+/// Squared distance (physical px) from (`x`, `y`) to the rect at (`rx`, `ry`)
+/// of size (`rw`, `rh`); `0.0` when the point lies inside the rect.
+fn rect_distance_sq(rx: i32, ry: i32, rw: u32, rh: u32, x: f64, y: f64) -> f64 {
+    let (left, top) = (rx as f64, ry as f64);
+    let (right, bottom) = (left + rw as f64, top + rh as f64);
+    let dx = if x < left {
+        left - x
+    } else if x > right {
+        x - right
+    } else {
+        0.0
+    };
+    let dy = if y < top {
+        top - y
+    } else if y > bottom {
+        y - bottom
+    } else {
+        0.0
+    };
+    dx * dx + dy * dy
+}
+
+/// Clamp `desired` (a candidate top-left for a `popup_w` × `popup_h` window,
+/// physical px) so the window stays inside the rect at (`rx`, `ry`) of size
+/// (`rw`, `rh`). If the window is larger than the rect on an axis, the rect's
+/// origin wins on that axis so the result is never off-screen.
+fn clamp_popup_to_rect(
+    desired: tauri::PhysicalPosition<i32>,
+    popup_w: u32,
+    popup_h: u32,
+    rx: i32,
+    ry: i32,
+    rw: u32,
+    rh: u32,
+) -> tauri::PhysicalPosition<i32> {
+    let max_x = rx + rw.saturating_sub(popup_w) as i32;
+    let max_y = ry + rh.saturating_sub(popup_h) as i32;
+    tauri::PhysicalPosition::new(desired.x.clamp(rx, max_x), desired.y.clamp(ry, max_y))
+}
+
+/// Clamp `desired` (a candidate top-left for the popup) into the work area of
+/// the monitor it lies on — the nearest one if none contains it — sizing the
+/// popup for that monitor's scale factor so it can never hang off-screen (N6).
+fn clamp_popup_target(
+    window: &tauri::WebviewWindow,
+    desired: tauri::PhysicalPosition<i32>,
+) -> tauri::PhysicalPosition<i32> {
+    let Ok(monitors) = window.available_monitors() else {
+        return desired;
+    };
+    let x = desired.x as f64;
+    let y = desired.y as f64;
+    let Some(monitor) = monitors.iter().min_by(|a, b| {
+        let dist = |m: &tauri::Monitor| {
+            let wa = m.work_area();
+            rect_distance_sq(
+                wa.position.x,
+                wa.position.y,
+                wa.size.width,
+                wa.size.height,
+                x,
+                y,
+            )
+        };
+        dist(a)
+            .partial_cmp(&dist(b))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    }) else {
+        return desired;
+    };
+
+    // Expected physical size on that monitor: rescale the window's current
+    // size (which reflects whatever scale it is on now) by the ratio of the
+    // target monitor's scale to the current one.
+    let (popup_w, popup_h) = match (window.outer_size(), window.scale_factor()) {
+        (Ok(size), Ok(scale)) if scale > 0.0 => {
+            let ratio = monitor.scale_factor() / scale;
+            (
+                (size.width as f64 * ratio).round().max(1.0) as u32,
+                (size.height as f64 * ratio).round().max(1.0) as u32,
+            )
+        }
+        // Window unavailable: skip the size adjustment (the clamp still
+        // keeps the anchor inside the monitor).
+        _ => (0, 0),
+    };
+
+    let wa = monitor.work_area();
+    clamp_popup_to_rect(
+        desired,
+        popup_w,
+        popup_h,
+        wa.position.x,
+        wa.position.y,
+        wa.size.width,
+        wa.size.height,
+    )
+}
+
 /// Position the popup at the cursor and show it, notifying the frontend to
 /// refetch state. The caller must store the correction/error in
 /// `CaptureState` *before* calling this, so the refetch triggered by the
 /// emitted event sees the new data. Hiding a Tauri window does not unmount
 /// its React component, so PopupView also listens for "correction-updated"
 /// (its mount-time fetch covers the first show).
+///
+/// The anchor is clamped into the cursor's monitor and re-asserted after
+/// `show()` (N6): showing on a monitor with a different scale triggers
+/// `WM_DPICHANGED`, where Tao applies its own suggested rect after our
+/// position would otherwise land.
 fn show_popup_at_cursor(app: &AppHandle) {
     // Get mouse position using our existing enigo dependency.
     let (x, y) = match Enigo::new(&EnigoSettings::default()) {
         Ok(e) => match e.location() {
-            Ok((x, y)) => (x as f64, y as f64),
-            Err(_) => (500.0, 500.0),
+            Ok((x, y)) => (x, y),
+            Err(_) => (500, 500),
         },
-        Err(_) => (500.0, 500.0),
+        Err(_) => (500, 500),
     };
 
     if let Some(window) = app.get_webview_window("popup") {
-        let _ = window.set_position(tauri::PhysicalPosition::new(x, y + 20.0)); // Offset slightly below cursor
+        // Anchor slightly below the cursor, clamped to the cursor's monitor
+        // so the popup can never appear off-screen near a screen edge.
+        let target = clamp_popup_target(
+            &window,
+            tauri::PhysicalPosition::new(x, y + POPUP_CURSOR_OFFSET_Y),
+        );
+        {
+            let state = app.state::<CaptureState>();
+            let mut inner = state.inner.lock().unwrap();
+            inner.popup_target = Some(target);
+        }
+        let _ = window.set_position(target);
         let _ = window.emit("correction-updated", ());
         let _ = window.show();
+        // Re-assert after show(): if the target monitor's scale differs,
+        // Windows' WM_DPICHANGED handling moves the window to its own
+        // suggested rect; this queued call lands after that.
+        let _ = window.set_position(target);
         let _ = window.set_focus();
     }
 }
@@ -271,6 +401,43 @@ fn show_popup_error(app: &AppHandle, message: String) {
         inner.set_error(message);
     }
     show_popup_at_cursor(app);
+}
+
+/// Re-assert the popup's stored cursor anchor after a display-scale change
+/// (N6). Runs on a short-lived thread on purpose: Tao's `WM_DPICHANGED`
+/// handler emits `ScaleFactorChanged` *before* applying
+/// `SetWindowPos(suggested_rect)` (tao `event_loop.rs`), so a re-apply
+/// issued from inside the listener would be overwritten by that rect —
+/// while a window message queued from another thread can only be processed
+/// once the current dispatch has finished, i.e. after it.
+fn reapply_popup_position(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("popup") else {
+        return;
+    };
+    let target = {
+        let state = app.state::<CaptureState>();
+        state.inner.lock().unwrap().popup_target
+    };
+    let Some(target) = target else {
+        return;
+    };
+    // Re-clamp with the window's current size: Tao has by now resized the
+    // window for the new scale factor.
+    let _ = window.set_position(clamp_popup_target(&window, target));
+}
+
+/// Listen for display-scale changes on the popup window and re-assert the
+/// cursor anchor (see [`reapply_popup_position`]). Registered once during
+/// setup, by which point the config-defined windows already exist.
+fn setup_scale_change_reapply(app: &AppHandle) {
+    let Some(popup) = app.get_webview_window("popup") else {
+        return;
+    };
+    let handle = app.clone();
+    popup.listen("tauri://scale-change", move |_| {
+        let handle = handle.clone();
+        let _ = thread::spawn(move || reapply_popup_position(&handle));
+    });
 }
 
 fn handle_capture(app: &AppHandle) {
@@ -675,7 +842,9 @@ pub fn run() {
         .setup(|app| {
             let handle = app.handle().clone();
             register_shortcuts(&handle).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
-            setup_tray(&handle).map_err(|e| -> Box<dyn std::error::Error> { e.into() })
+            setup_tray(&handle).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            setup_scale_change_reapply(&handle);
+            Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_hotkey_settings,
@@ -711,6 +880,7 @@ mod tests {
             error: None,
             target_window: Some(42),
             paste_target: None,
+            popup_target: None,
         };
 
         inner.set_error("boom".to_string());
@@ -742,5 +912,67 @@ mod tests {
 
         let second = acquire_capture_guard(flag.clone()).expect("re-acquire after drop succeeds");
         drop(second);
+    }
+
+    #[test]
+    fn clamp_popup_to_rect_keeps_the_popup_inside() {
+        // Fully inside: unchanged.
+        let p = clamp_popup_to_rect(
+            tauri::PhysicalPosition::new(10, 20),
+            100,
+            50,
+            0,
+            0,
+            1000,
+            800,
+        );
+        assert_eq!((p.x, p.y), (10, 20));
+
+        // Past the bottom-right corner: pulled back so the popup fits.
+        let p = clamp_popup_to_rect(
+            tauri::PhysicalPosition::new(950, 780),
+            100,
+            50,
+            0,
+            0,
+            1000,
+            800,
+        );
+        assert_eq!((p.x, p.y), (900, 750));
+
+        // Off the top-left of a monitor placed at negative coordinates.
+        let p = clamp_popup_to_rect(
+            tauri::PhysicalPosition::new(-2000, -60),
+            100,
+            50,
+            -1920,
+            0,
+            1920,
+            1080,
+        );
+        assert_eq!((p.x, p.y), (-1920, 0));
+
+        // Bigger than the rect: the rect's origin wins, never off-screen.
+        let p = clamp_popup_to_rect(
+            tauri::PhysicalPosition::new(50, 50),
+            2000,
+            2000,
+            0,
+            0,
+            800,
+            600,
+        );
+        assert_eq!((p.x, p.y), (0, 0));
+    }
+
+    #[test]
+    fn rect_distance_sq_is_zero_inside_and_measures_the_gap_outside() {
+        assert_eq!(rect_distance_sq(0, 0, 100, 100, 50.0, 50.0), 0.0);
+        // 10 px past the right edge.
+        assert_eq!(rect_distance_sq(0, 0, 100, 100, 110.0, 50.0), 100.0);
+        // 30 px below the bottom edge.
+        assert_eq!(rect_distance_sq(0, 0, 100, 100, 50.0, 130.0), 900.0);
+        // Diagonal: 10² + 30².
+        assert_eq!(rect_distance_sq(0, 0, 100, 100, 110.0, 130.0), 1000.0);
     }
 }
