@@ -51,6 +51,8 @@ Feature/phase tracking. The full capability inventory (FEATURES.md) is written a
 - [ ] 7.2 — Multi-language support
 - [ ] 7.3 — Custom dictionary / ignored words
 - [ ] 7.4 — LLM fallback
+- [ ] N19 — Spelling suggestion picker: single word / 2–3 word typos open a popup listing candidate corrections to choose from (based on what was written), instead of one auto-applied fix
+- [ ] N20 — Whole-text grammar rewrite: long blocks must be restructured to natural English flow end-to-end (today LanguageTool only flags local issues — blocks often come back unchanged or partially wrong; needs LLM-level rewriting, ties into 7.4)
 
 ### Phase 8 — Theme
 - [ ] N18 — Dark popup theme
