@@ -51,6 +51,10 @@ struct CaptureInner {
     /// Restored on paste so Ctrl+V reaches the user's original app instead
     /// of the popup.
     target_window: Option<isize>,
+    /// Paste target frozen by [`stage_paste`] and consumed by
+    /// [`finish_paste`] (two-phase paste, N13): a capture arriving during
+    /// the feedback beat must not redirect a pending paste.
+    paste_target: Option<isize>,
 }
 
 impl Default for CaptureState {
@@ -61,6 +65,7 @@ impl Default for CaptureState {
                 corrected: None,
                 error: None,
                 target_window: None,
+                paste_target: None,
             }),
             capture_in_progress: Arc::new(AtomicBool::new(false)),
         }
@@ -498,23 +503,50 @@ fn dismiss_popup(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Phase 1 of the paste (N13): write the correction to the clipboard and
+/// freeze the paste target, while the popup stays visible so the frontend
+/// can paint its "Pasted" feedback. Phase 2 ([`finish_paste`]) is invoked
+/// by the frontend after the feedback beat.
+///
+/// A failure here is visible: the popup is still open, so the frontend
+/// surfaces the error inline instead of losing it with a hidden window.
 #[tauri::command]
-fn apply_correction_and_paste(app: AppHandle) -> Result<(), String> {
-    let (corrected, target_window) = {
+fn stage_paste(app: AppHandle) -> Result<(), String> {
+    let corrected = {
         let state = app.state::<CaptureState>();
-        let inner = state.inner.lock().unwrap();
+        let mut inner = state.inner.lock().unwrap();
         let corrected = inner
             .corrected
             .clone()
             .ok_or("No correction available to paste")?;
-        (corrected, inner.target_window)
+        // Freeze the target now: a capture arriving during the feedback
+        // beat must not redirect this pending paste.
+        inner.paste_target = inner.target_window;
+        corrected
     };
 
-    // The popup is (or was) the foreground window, so a Ctrl+V sent now would
-    // land in its webview. Hide it and restore focus to the window recorded
-    // at capture time *before* synthesizing the paste chord. On non-Windows
-    // there is no recorded handle, so hiding first is the fallback: focus
-    // settles on the next window in z-order while we wait below.
+    write_clipboard_text(&corrected)
+}
+
+/// Phase 2 of the paste: hide the popup, restore the capture target's
+/// focus and send Ctrl+V. Runs on Tauri's command worker thread — the
+/// same path the original single-command paste used for weeks (a detached
+/// background thread stalled silently at `hide()` during N13 testing, so
+/// window operations deliberately stay on the command thread).
+#[tauri::command]
+fn finish_paste(app: AppHandle) -> Result<(), String> {
+    let target_window = {
+        let state = app.state::<CaptureState>();
+        let inner = state.inner.lock().unwrap();
+        inner.paste_target
+    };
+
+    // The popup is (or was) the foreground window, so a Ctrl+V sent now
+    // would land in its webview. Hide it and restore focus to the window
+    // recorded at capture time *before* synthesizing the paste chord. On
+    // non-Windows there is no recorded handle, so hiding first is the
+    // fallback: focus settles on the next window in z-order while we
+    // wait below.
     if let Some(window) = app.get_webview_window("popup") {
         let _ = window.hide();
     }
@@ -525,17 +557,18 @@ fn apply_correction_and_paste(app: AppHandle) -> Result<(), String> {
     // synthesized chord is sent to whatever is foreground.
     thread::sleep(Duration::from_millis(50));
 
-    write_clipboard_text(&corrected)?;
-    send_chord_to_foreground(ChordKey::V)?;
-
-    // Deliberately leave the corrected text on the clipboard (no restore of
-    // the pre-capture clipboard): it permits an immediate re-paste, and a
-    // delayed restore could race the target app's asynchronous clipboard
-    // read for the Ctrl+V above or clobber whatever the user copied while
-    // the popup was open. The user's clipboard was already restored right
-    // after capture, before the grammar check.
-
-    Ok(())
+    // The popup is gone by now, so a chord failure can no longer be shown
+    // in the UI; log it. Deliberately leave the corrected text on the
+    // clipboard (no restore of the pre-capture clipboard): it permits an
+    // immediate re-paste, and a delayed restore could race the target
+    // app's asynchronous clipboard read for the Ctrl+V above or clobber
+    // whatever the user copied while the popup was open. The user's
+    // clipboard was already restored right after capture, before the
+    // grammar check.
+    send_chord_to_foreground(ChordKey::V).map_err(|e| {
+        eprintln!("paste chord failed: {e}");
+        e
+    })
 }
 
 /// Return the settings for the frontend. The API key is **never** sent to
@@ -647,7 +680,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_hotkey_settings,
             update_hotkey_settings,
-            apply_correction_and_paste,
+            stage_paste,
+            finish_paste,
             get_correction_data,
             dismiss_popup
         ])
@@ -676,6 +710,7 @@ mod tests {
             corrected: Some("fixed".to_string()),
             error: None,
             target_window: Some(42),
+            paste_target: None,
         };
 
         inner.set_error("boom".to_string());

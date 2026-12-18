@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
@@ -137,6 +137,41 @@ export function PopupView() {
   const [corrected, setCorrected] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  /** N13: the correction was handed to the backend; shows "✓ Pasted". */
+  const [pasted, setPasted] = useState(false);
+  /** N13: clipboard failure while the popup stayed open — shown inline. */
+  const [pasteError, setPasteError] = useState<string | null>(null);
+  const pasteInFlight = useRef(false);
+  /** Mirrors `error` so the window-level Enter handler never reads a stale value. */
+  const errorRef = useRef(error);
+  errorRef.current = error;
+  const buttonRef = useRef<HTMLButtonElement>(null);
+
+  const handlePaste = useCallback(async () => {
+    // Reentrancy guard: Enter repeats, or Enter landing on the focused
+    // button alongside a click, must deliver the correction exactly once.
+    if (pasteInFlight.current) return;
+    pasteInFlight.current = true;
+    setPasteError(null);
+    try {
+      // Phase 1: clipboard + frozen paste target; the popup stays visible
+      // so the "✓ Pasted" feedback can paint (N13).
+      await invoke("stage_paste");
+      setPasted(true);
+      // Phase 2 after the feedback beat: backend hides the popup, restores
+      // the capture target's focus and sends Ctrl+V.
+      window.setTimeout(() => {
+        void invoke("finish_paste").catch((err) => {
+          console.error("Failed to deliver paste:", err);
+        });
+      }, 400);
+    } catch (err) {
+      // The backend writes the clipboard while the popup is still open, so
+      // a failure here means the popup is visible: surface it.
+      pasteInFlight.current = false;
+      setPasteError(String(err));
+    }
+  }, []);
 
   useEffect(() => {
     let hideTimer: ReturnType<typeof setTimeout> | undefined;
@@ -172,6 +207,11 @@ export function PopupView() {
           setCorrected(data.corrected);
           setError(data.error);
           setLoading(false);
+          // Fresh capture: the popup may have been hidden without unmounting
+          // (hide does not unmount React), so clear any previous paste state.
+          setPasted(false);
+          setPasteError(null);
+          pasteInFlight.current = false;
           scheduleAutoHide(data.error ? AUTO_HIDE_ERROR_MS : AUTO_HIDE_SUCCESS_MS);
         })
         .catch((err) => {
@@ -191,12 +231,24 @@ export function PopupView() {
       loadCorrection();
     });
 
-    // Esc dismisses. Click-outside dismisses via window blur (clicking
-    // another window unfocuses the popup; clicking the Paste button does
-    // not blur — same window — so paste still works).
+    // Esc dismisses. Enter pastes (N4) — or dismisses the error view, so
+    // the whole popup is keyboard-only. preventDefault suppresses the
+    // focused button's native Enter activation, keeping the paste on
+    // exactly one code path (handlePaste). Click-outside dismisses via
+    // window blur (clicking another window unfocuses the popup; clicking
+    // the Paste button does not blur — same window — so paste still works).
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         dismissPopup();
+        return;
+      }
+      if (e.key === "Enter" && !e.repeat) {
+        e.preventDefault();
+        if (errorRef.current) {
+          dismissPopup();
+        } else {
+          void handlePaste();
+        }
       }
     };
     window.addEventListener("keydown", handleKeyDown);
@@ -208,21 +260,22 @@ export function PopupView() {
       clearHideTimer();
       void unlisten.then((f) => f());
     };
-  }, []);
+  }, [handlePaste]);
+
+  // N4: keep the Paste button focused whenever the success view is up, so
+  // Space/Enter work without a click. Runs after every commit that shows
+  // the button (initial load and each `correction-updated` refetch).
+  useEffect(() => {
+    if (!loading && !error) {
+      buttonRef.current?.focus();
+    }
+  }, [loading, error]);
 
   const handleDismiss = async () => {
     try {
       await invoke("dismiss_popup");
     } catch (err) {
       console.error("Failed to dismiss popup:", err);
-    }
-  };
-
-  const handlePaste = async () => {
-    try {
-      await invoke("apply_correction_and_paste");
-    } catch (err) {
-      console.error(err);
     }
   };
 
@@ -293,20 +346,33 @@ export function PopupView() {
         {renderHighlightedCorrected(original, corrected)}
       </p>
       <button
+        ref={buttonRef}
         onClick={handlePaste}
+        disabled={pasted}
         style={{
           width: "100%",
           padding: "0.5rem",
-          backgroundColor: "#0056b3",
+          backgroundColor: pasted ? "#2e7d32" : "#0056b3",
           color: "#fff",
           border: "none",
           borderRadius: "4px",
-          cursor: "pointer",
+          cursor: pasted ? "default" : "pointer",
           fontWeight: "600",
         }}
       >
-        Paste Correction
+        {pasted ? "✓ Pasted" : "Paste Correction"}
       </button>
+      {pasteError && (
+        <p
+          style={{
+            margin: "0.5rem 0 0",
+            fontSize: "0.8rem",
+            color: "#c62828",
+          }}
+        >
+          Paste failed: {pasteError}
+        </p>
+      )}
     </div>
   );
 }
