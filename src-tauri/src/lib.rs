@@ -7,11 +7,13 @@ use arboard::Clipboard;
 use chord::{ChordKey, EnigoInjector, send_chord};
 use enigo::{Enigo, Mouse, Settings as EnigoSettings};
 use provider::GrammarEngine;
+use serde::Serialize;
 use settings::{AppSettings, AppSettingsView, Severity};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{thread, time::Duration};
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Listener, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutEvent, ShortcutState};
@@ -19,8 +21,10 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutEvent, S
 #[cfg(windows)]
 use windows::Win32::Foundation::HWND;
 #[cfg(windows)]
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetForegroundWindow, IsWindow, SetForegroundWindow,
+    BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsWindow, SetForegroundWindow,
 };
 
 struct CaptureState {
@@ -29,6 +33,28 @@ struct CaptureState {
     /// `true` while a capture is running on its background thread.
     capture_in_progress: Arc<AtomicBool>,
 }
+
+/// One completed paste, kept in memory so the user can undo it (N12).
+/// Deliberately session-only and never persisted: the entries hold the
+/// user's own words, so they die with the process.
+#[derive(Clone, Serialize)]
+struct HistoryEntry {
+    /// The selection as it was before the paste — what undo puts back.
+    original: String,
+    /// The text that actually landed (the correction, or the user's edit).
+    applied: String,
+    /// Window the paste went to, so undo can restore its focus first.
+    /// Not serialized: it is a raw HWND, meaningless to the frontend.
+    #[serde(skip)]
+    target: Option<isize>,
+    /// Unix epoch ms, for the Settings history list's timestamps.
+    at_ms: u64,
+}
+
+/// Session cap for [`CaptureInner::history`]: the oldest entry is evicted
+/// past this. Generous for an undo feature, small enough that nothing
+/// lingers in memory longer than a working session.
+const HISTORY_LIMIT: usize = 20;
 
 struct CaptureInner {
     original: Option<String>,
@@ -62,6 +88,14 @@ struct CaptureInner {
     /// otherwise leave the popup away from the cursor). See
     /// [`reapply_popup_position`].
     popup_target: Option<tauri::PhysicalPosition<i32>>,
+    /// Text staged by [`stage_paste`] and consumed by [`finish_paste`],
+    /// which records it into `history` only once the paste chord lands —
+    /// a staged-but-failed paste must not be undoable into a re-paste of
+    /// the original.
+    applied: Option<String>,
+    /// Completed pastes, oldest first, capped at [`HISTORY_LIMIT`].
+    /// In-memory only (see [`HistoryEntry`]).
+    history: Vec<HistoryEntry>,
 }
 
 impl Default for CaptureState {
@@ -74,6 +108,8 @@ impl Default for CaptureState {
                 target_window: None,
                 paste_target: None,
                 popup_target: None,
+                applied: None,
+                history: Vec::new(),
             }),
             capture_in_progress: Arc::new(AtomicBool::new(false)),
         }
@@ -92,6 +128,7 @@ impl CaptureInner {
         self.corrected = Some(corrected);
         self.error = None;
         self.target_window = target_window;
+        self.applied = None;
     }
 
     /// Store a user-facing error for the popup's error mode, clearing any
@@ -102,6 +139,24 @@ impl CaptureInner {
         self.corrected = None;
         self.error = Some(error);
         self.target_window = None;
+        self.applied = None;
+    }
+
+    /// Record a completed paste for undo (N12), evicting the oldest entry
+    /// once at [`HISTORY_LIMIT`].
+    fn record_paste(&mut self, original: String, applied: String, target: Option<isize>) {
+        if self.history.len() >= HISTORY_LIMIT {
+            self.history.remove(0);
+        }
+        self.history.push(HistoryEntry {
+            original,
+            applied,
+            target,
+            at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+        });
     }
 }
 
@@ -209,10 +264,13 @@ fn foreground_window() -> Option<isize> {
 
 /// Best-effort restore of a window previously returned by [`foreground_window`]
 /// to the foreground. No-op on non-Windows platforms.
+///
+/// Returns whether `SetForegroundWindow` reported success; callers that can
+/// still see the result (undo) log it, the paste path ignores it.
 #[cfg(windows)]
-fn restore_foreground_window(handle: isize) {
+fn restore_foreground_window(handle: isize) -> bool {
     if handle == 0 {
-        return;
+        return false;
     }
     let hwnd = HWND(handle as *mut std::ffi::c_void);
     // SAFETY: `handle` came from GetForegroundWindow() earlier in this same
@@ -221,15 +279,35 @@ fn restore_foreground_window(handle: isize) {
     // safe on any HWND value and a failure is simply ignored.
     unsafe {
         if !IsWindow(Some(hwnd)).as_bool() {
-            return;
+            return false;
         }
         let _ = BringWindowToTop(hwnd);
-        let _ = SetForegroundWindow(hwnd);
+        // Attach to the current foreground thread's input queue first:
+        // without it SetForegroundWindow is refused when called from a
+        // worker thread (undo runs on the command thread while our own
+        // Settings window is foreground). The paste path never needed this
+        // because hiding the popup makes Windows reactivate the target on
+        // its own — undo has no hide to lean on (N12 live test).
+        let fg = GetForegroundWindow();
+        let mut pid = 0u32;
+        let fg_tid = GetWindowThreadProcessId(fg, Some(&mut pid));
+        let my_tid = GetCurrentThreadId();
+        let attached = fg_tid != my_tid && AttachThreadInput(my_tid, fg_tid, true).as_bool();
+        let ok = SetForegroundWindow(hwnd).as_bool();
+        if attached {
+            // Best-effort detach: BOOL is #[must_use], so bind it — an
+            // underscore-prefixed name consumes the value without pretending
+            // the result matters.
+            let _detached = AttachThreadInput(my_tid, fg_tid, false);
+        }
+        ok
     }
 }
 
 #[cfg(not(windows))]
-fn restore_foreground_window(_handle: isize) {}
+fn restore_foreground_window(_handle: isize) -> bool {
+    false
+}
 
 /// Handle of the "popup" window itself, so it is never recorded as the paste
 /// target if a capture somehow starts while the popup is foreground.
@@ -558,14 +636,46 @@ fn handle_capture(app: &AppHandle) {
 
 /// Menu item id for the tray's "Open Settings" entry.
 const TRAY_OPEN_SETTINGS_ID: &str = "open-settings";
+/// Menu item id for the tray's "Undo Last Correction" entry (N12).
+const TRAY_UNDO_ID: &str = "undo-last";
 /// Menu item id for the tray's "Quit" entry.
 const TRAY_QUIT_ID: &str = "quit";
 
-/// Build the system-tray icon with its menu ("Open Settings" / "Quit").
+/// Managed handle to the tray's undo item so its enabled state can follow
+/// the paste history: enabled after a paste lands, disabled once undo
+/// empties the history (a greyed-out item states the situation without a
+/// dead click).
+struct UndoMenuItem(MenuItem<tauri::Wry>);
+
+/// Re-enable/disable the tray's undo item to match whether anything is
+/// left to undo. A missing state (pre-tray startup) is not an error.
+fn sync_undo_item(app: &AppHandle, can_undo: bool) {
+    if let Some(item) = app.try_state::<UndoMenuItem>() {
+        let _ = item.0.set_enabled(can_undo);
+    }
+}
+
+/// Push an entry back onto the history after a failed undo, so the user
+/// can retry instead of silently losing the record.
+fn restore_history_entry(app: &AppHandle, entry: HistoryEntry) {
+    let state = app.state::<CaptureState>();
+    state.inner.lock().unwrap().history.push(entry);
+}
+
+/// Whether any pasted correction is still awaiting undo.
+fn history_not_empty(app: &AppHandle) -> bool {
+    let state = app.state::<CaptureState>();
+    !state.inner.lock().unwrap().history.is_empty()
+}
+
+/// Build the system-tray icon with its menu ("Open Settings" / "Undo Last
+/// Correction" / "Quit").
 ///
 /// The app's default window icon is reused as the tray icon. "Open Settings"
 /// unminimizes, shows, and focuses the main window (which close-to-tray
-/// keeps alive in the background); "Quit" exits the process explicitly.
+/// keeps alive in the background); "Undo Last Correction" (N12) starts
+/// disabled and is armed by [`sync_undo_item`] once a paste completes;
+/// "Quit" exits the process explicitly.
 fn setup_tray(app: &AppHandle) -> Result<(), String> {
     let open_item = MenuItem::with_id(
         app,
@@ -575,9 +685,27 @@ fn setup_tray(app: &AppHandle) -> Result<(), String> {
         Option::<&str>::None,
     )
     .map_err(|e| e.to_string())?;
+    // Disabled until the first paste of the session (see sync_undo_item).
+    let undo_item = MenuItem::with_id(
+        app,
+        TRAY_UNDO_ID,
+        "Undo Last Correction",
+        false,
+        Option::<&str>::None,
+    )
+    .map_err(|e| e.to_string())?;
     let quit_item = MenuItem::with_id(app, TRAY_QUIT_ID, "Quit", true, Option::<&str>::None)
         .map_err(|e| e.to_string())?;
-    let menu = Menu::with_items(app, &[&open_item, &quit_item]).map_err(|e| e.to_string())?;
+    let sep_top = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
+    let sep_bottom = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
+    let menu = Menu::with_items(
+        app,
+        &[&open_item, &sep_top, &undo_item, &sep_bottom, &quit_item],
+    )
+    .map_err(|e| e.to_string())?;
+
+    // Expose the item to sync_undo_item (finish_paste / undo_last_paste).
+    app.manage(UndoMenuItem(undo_item));
 
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)
@@ -587,6 +715,11 @@ fn setup_tray(app: &AppHandle) -> Result<(), String> {
                     let _ = window.unminimize();
                     let _ = window.show();
                     let _ = window.set_focus();
+                }
+            }
+            TRAY_UNDO_ID => {
+                if let Err(e) = undo_last_paste(app.clone()) {
+                    eprintln!("tray undo failed: {e}");
                 }
             }
             TRAY_QUIT_ID => app.exit(0),
@@ -697,7 +830,7 @@ fn stage_paste(app: AppHandle, edited: Option<String>) -> Result<(), String> {
         // Freeze the target now: a capture arriving during the feedback
         // beat must not redirect this pending paste.
         inner.paste_target = inner.target_window;
-        match edited {
+        let text = match edited {
             // An empty edit would silently delete the selection on paste —
             // refuse it while the popup can still show the reason.
             Some(text) if text.trim().is_empty() => {
@@ -705,7 +838,11 @@ fn stage_paste(app: AppHandle, edited: Option<String>) -> Result<(), String> {
             }
             Some(text) => text,
             None => inner.corrected.clone().unwrap_or_default(),
-        }
+        };
+        // Remember what is being staged so finish_paste can record it for
+        // undo once the chord actually lands.
+        inner.applied = Some(text.clone());
+        text
     };
 
     write_clipboard_text(&corrected)
@@ -718,10 +855,17 @@ fn stage_paste(app: AppHandle, edited: Option<String>) -> Result<(), String> {
 /// window operations deliberately stay on the command thread).
 #[tauri::command]
 fn finish_paste(app: AppHandle) -> Result<(), String> {
-    let target_window = {
+    let (target_window, record) = {
         let state = app.state::<CaptureState>();
         let inner = state.inner.lock().unwrap();
-        inner.paste_target
+        // Snapshot the undo payload alongside the target: a capture may
+        // land while the window operations below run, and the history
+        // must describe *this* paste, not the next one.
+        let record = match (&inner.original, &inner.applied) {
+            (Some(original), Some(applied)) => Some((original.clone(), applied.clone())),
+            _ => None,
+        };
+        (inner.paste_target, record)
     };
 
     // The popup is (or was) the foreground window, so a Ctrl+V sent now
@@ -734,7 +878,7 @@ fn finish_paste(app: AppHandle) -> Result<(), String> {
         let _ = window.hide();
     }
     if let Some(handle) = target_window {
-        restore_foreground_window(handle);
+        let _ = restore_foreground_window(handle);
     }
     // Give the target window a moment to actually take focus before the
     // synthesized chord is sent to whatever is foreground.
@@ -751,7 +895,69 @@ fn finish_paste(app: AppHandle) -> Result<(), String> {
     send_chord_to_foreground(ChordKey::V).map_err(|e| {
         eprintln!("paste chord failed: {e}");
         e
-    })
+    })?;
+
+    // The paste landed: record it for undo (N12) and arm the tray item.
+    // Recording only now keeps a failed paste out of the history — there
+    // would be nothing selected for undo to replace.
+    if let Some((original, applied)) = record {
+        let state = app.state::<CaptureState>();
+        state
+            .inner
+            .lock()
+            .unwrap()
+            .record_paste(original, applied, target_window);
+        sync_undo_item(&app, true);
+    }
+    Ok(())
+}
+
+/// Undo the last completed paste (N12): put the original text back on the
+/// clipboard, restore focus to the window it was pasted into, and send
+/// Ctrl+V. This replaces the correction only while the pasted text is
+/// still selected — how editors leave a paste-over-selection — so the
+/// undo is a no-op (an insertion at the caret) if the user has moved on.
+///
+/// The entry is popped first and pushed back on any failure, so a locked
+/// clipboard or a failed chord never loses the record: the tray item
+/// stays armed and the user can retry.
+#[tauri::command]
+fn undo_last_paste(app: AppHandle) -> Result<(), String> {
+    let entry = {
+        let state = app.state::<CaptureState>();
+        let mut inner = state.inner.lock().unwrap();
+        match inner.history.pop() {
+            Some(entry) => entry,
+            None => return Err("Nothing to undo".to_string()),
+        }
+    };
+
+    if let Err(e) = write_clipboard_text(&entry.original) {
+        restore_history_entry(&app, entry);
+        return Err(e);
+    }
+    if let Some(handle) = entry.target {
+        let _ = restore_foreground_window(handle);
+    }
+    // Same focus-settle beat as finish_paste before the synthesized chord.
+    thread::sleep(Duration::from_millis(50));
+    if let Err(e) = send_chord_to_foreground(ChordKey::V) {
+        eprintln!("undo chord failed: {e}");
+        restore_history_entry(&app, entry);
+        return Err(e);
+    }
+
+    sync_undo_item(&app, history_not_empty(&app));
+    Ok(())
+}
+
+/// Recent pastes, newest first, for the Settings history list (N12).
+/// The HWND stays backend-only (`#[serde(skip)]` on the entry).
+#[tauri::command]
+fn get_paste_history(app: AppHandle) -> Vec<HistoryEntry> {
+    let state = app.state::<CaptureState>();
+    let inner = state.inner.lock().unwrap();
+    inner.history.iter().rev().cloned().collect()
 }
 
 /// Return the settings for the frontend. The API key is **never** sent to
@@ -867,6 +1073,8 @@ pub fn run() {
             update_hotkey_settings,
             stage_paste,
             finish_paste,
+            undo_last_paste,
+            get_paste_history,
             get_correction_data,
             dismiss_popup
         ])
@@ -897,6 +1105,8 @@ mod tests {
             target_window: Some(42),
             paste_target: None,
             popup_target: None,
+            applied: Some("staged".to_string()),
+            history: Vec::new(),
         };
 
         inner.set_error("boom".to_string());
@@ -904,12 +1114,46 @@ mod tests {
         assert_eq!(inner.corrected, None);
         assert_eq!(inner.error.as_deref(), Some("boom"));
         assert_eq!(inner.target_window, None);
+        // A stale staged paste must not survive into the error state.
+        assert_eq!(inner.applied, None);
 
         inner.set_correction("orig2".to_string(), "fixed2".to_string(), Some(7));
         assert_eq!(inner.original.as_deref(), Some("orig2"));
         assert_eq!(inner.corrected.as_deref(), Some("fixed2"));
         assert_eq!(inner.error, None);
         assert_eq!(inner.target_window, Some(7));
+        assert_eq!(inner.applied, None);
+    }
+
+    #[test]
+    fn paste_history_caps_at_limit_and_keeps_newest() {
+        let mut inner = CaptureInner {
+            original: None,
+            corrected: None,
+            error: None,
+            target_window: None,
+            paste_target: None,
+            popup_target: None,
+            applied: None,
+            history: Vec::new(),
+        };
+
+        for i in 0..(HISTORY_LIMIT + 3) {
+            inner.record_paste(format!("orig {i}"), format!("applied {i}"), None);
+        }
+
+        assert_eq!(inner.history.len(), HISTORY_LIMIT);
+        // The three oldest were evicted; entries stay oldest-first.
+        assert_eq!(inner.history.first().unwrap().original, "orig 3");
+        assert_eq!(
+            inner.history.last().unwrap().original,
+            format!("orig {}", HISTORY_LIMIT + 2)
+        );
+        // Undo payload round-trips: what gets restored is the original.
+        assert_eq!(
+            inner.history.last().unwrap().applied,
+            format!("applied {}", HISTORY_LIMIT + 2)
+        );
     }
 
     #[test]

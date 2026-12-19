@@ -27,6 +27,19 @@ interface AppSettings {
 
 const DEFAULT_ENDPOINT = "https://api.languagetool.org/v2/check";
 
+/** One completed paste as returned by the backend (N12). */
+interface HistoryItem {
+  original: string;
+  applied: string;
+  at_ms: number;
+}
+
+/** Trim long selections for the history list without hiding the change. */
+function truncateForHistory(text: string): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  return clean.length > 52 ? `${clean.slice(0, 49)}…` : clean;
+}
+
 const LANGUAGES: ReadonlyArray<{ value: string; label: string }> = [
   { value: "en-US", label: "English (US)" },
   { value: "en-GB", label: "English (UK)" },
@@ -143,6 +156,38 @@ function MainSettings() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState(false);
+  // N12 paste history: session-only, newest first (backend order).
+  const [history, setHistory] = useState<HistoryItem[]>([]);
+  const [undoing, setUndoing] = useState(false);
+  const [undoError, setUndoError] = useState<string | null>(null);
+
+  const refreshHistory = async () => {
+    try {
+      setHistory(await invoke<HistoryItem[]>("get_paste_history"));
+    } catch {
+      // The list is non-critical: on failure it simply stays as-is.
+    }
+  };
+
+  useEffect(() => {
+    void refreshHistory();
+    // Refresh whenever the window regains focus: a paste made while
+    // Settings sits in the background must appear when the user comes
+    // back (mount alone would show a stale, empty list forever).
+    let unlisten: (() => void) | undefined;
+    void getCurrentWindow()
+      .onFocusChanged((event) => {
+        if (event.payload) void refreshHistory();
+      })
+      .then((f) => {
+        unlisten = f;
+      })
+      .catch(() => {
+        // Focus tracking is a convenience; the mount fetch still ran.
+      });
+    return () => unlisten?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     invoke<AppSettings>("get_hotkey_settings")
@@ -191,6 +236,21 @@ function MainSettings() {
       }
     } finally {
       setAutostartBusy(false);
+    }
+  };
+
+  const handleUndo = async () => {
+    setUndoing(true);
+    setUndoError(null);
+    try {
+      // Restores the target window's focus and pastes the original over
+      // the correction — the Settings window ends up behind it by design.
+      await invoke("undo_last_paste");
+      await refreshHistory();
+    } catch (err) {
+      setUndoError(`Undo failed: ${err}`);
+    } finally {
+      setUndoing(false);
     }
   };
 
@@ -465,6 +525,95 @@ function MainSettings() {
           (capture)
         </p>
       )}
+
+      <div
+        style={{
+          marginTop: "2rem",
+          borderTop: "1px solid #eee",
+          paddingTop: "1rem",
+        }}
+      >
+        <h2
+          style={{
+            fontSize: "1.1rem",
+            marginBottom: "0.75rem",
+            color: "#333",
+          }}
+        >
+          Recent corrections
+        </h2>
+        {history.length === 0 ? (
+          <p style={hintStyle}>
+            Nothing pasted yet this session. Corrections you paste appear
+            here so the last one can be undone.
+          </p>
+        ) : (
+          <>
+            <ul style={{ listStyle: "none", padding: 0, margin: "0 0 1rem" }}>
+              {history.slice(0, 5).map((item, index) => (
+                <li
+                  key={`${item.at_ms}-${index}`}
+                  style={{
+                    display: "flex",
+                    gap: "0.6rem",
+                    alignItems: "baseline",
+                    padding: "0.35rem 0",
+                    fontSize: "0.85rem",
+                    borderBottom:
+                      index < Math.min(history.length, 5) - 1
+                        ? "1px solid #f2f2f2"
+                        : "none",
+                  }}
+                >
+                  <span
+                    style={{
+                      color: "#999",
+                      fontFamily: "monospace",
+                      fontSize: "0.75rem",
+                      flexShrink: 0,
+                    }}
+                  >
+                    {new Date(item.at_ms).toLocaleTimeString()}
+                  </span>
+                  <span style={{ color: "#999", minWidth: 0 }}>
+                    <s>{truncateForHistory(item.original)}</s>
+                  </span>
+                  <span style={{ color: "#2e7d32", minWidth: 0 }}>
+                    {truncateForHistory(item.applied)}
+                  </span>
+                </li>
+              ))}
+            </ul>
+            <button
+              onClick={() => void handleUndo()}
+              disabled={undoing}
+              style={{
+                padding: "0.5rem 1rem",
+                backgroundColor: "#fff",
+                color: "#c62828",
+                border: "1px solid #c62828",
+                borderRadius: "6px",
+                cursor: undoing ? "not-allowed" : "pointer",
+                fontSize: "0.9rem",
+                opacity: undoing ? 0.6 : 1,
+              }}
+            >
+              {undoing ? "Undoing..." : "Undo last paste"}
+            </button>
+            {undoError && (
+              <p style={{ ...fieldErrorStyle, marginTop: "0.5rem" }}>
+                {undoError}
+              </p>
+            )}
+            <p style={hintStyle}>
+              Undo puts the original text back and pastes it over the
+              correction — it applies while the pasted text is still
+              selected (most editors keep it selected after pasting).
+              History lives in memory only and clears when the app closes.
+            </p>
+          </>
+        )}
+      </div>
     </div>
   );
 }

@@ -31,7 +31,7 @@ ureq = { version = "2", features = ["json"] }
 # Same windows crate version Tauri itself depends on; used to record/restore
 # the foreground window so "Paste Correction" reaches the original app.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading"] }
 
 
 

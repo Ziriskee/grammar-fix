@@ -104,6 +104,7 @@ npm run tauri build
 | **Auto-hide** | 30 s for a correction popup, 8 s for an error |
 | **Dismiss** | <kbd>Esc</kbd> · click another window · timeout |
 | **Edit correction** | ✎ click the correction, or <kbd>Shift</kbd>+<kbd>Tab</kbd> → <kbd>Enter</kbd>; <kbd>Enter</kbd> pastes your edit, <kbd>Esc</kbd> backs out |
+| **Undo last paste** | Tray icon → *Undo Last Correction*, or Settings → *Recent corrections* → **Undo last paste** |
 
 **The flow:**
 
@@ -114,6 +115,7 @@ npm run tauri build
    - **Edit correction** — click the ✎ on the correction (or <kbd>Shift</kbd>+<kbd>Tab</kbd> → <kbd>Enter</kbd>), type your own wording, then <kbd>Enter</kbd> to paste it; <kbd>Esc</kbd> returns to the normal view.
    - **Dismiss** — <kbd>Esc</kbd> (twice if you're editing), click away, or just wait; nothing is pasted and nothing is kept.
 4. If nothing was selected or the check failed, the popup explains why, then disappears on its own.
+5. Changed your mind? **Undo** the last paste from the tray menu (*Undo Last Correction*) or Settings → *Recent corrections*: the original text goes back on the clipboard and is pasted over the correction (it must still be selected — most editors keep a paste selected). The history is session-only and lives in memory.
 
 ### ⚙️ Settings
 
