@@ -675,21 +675,37 @@ fn dismiss_popup(app: AppHandle) -> Result<(), String> {
 /// can paint its "Pasted" feedback. Phase 2 ([`finish_paste`]) is invoked
 /// by the frontend after the feedback beat.
 ///
+/// `edited` (N11) carries the user's modification of the correction when
+/// they changed it in the popup; `None` keeps the backend's stored value.
+/// The override is only passed when the user actually edited, so a stale
+/// frontend copy can never clobber a correction that arrived after its
+/// last refetch.
+///
 /// A failure here is visible: the popup is still open, so the frontend
 /// surfaces the error inline instead of losing it with a hidden window.
 #[tauri::command]
-fn stage_paste(app: AppHandle) -> Result<(), String> {
+fn stage_paste(app: AppHandle, edited: Option<String>) -> Result<(), String> {
     let corrected = {
         let state = app.state::<CaptureState>();
         let mut inner = state.inner.lock().unwrap();
-        let corrected = inner
-            .corrected
-            .clone()
-            .ok_or("No correction available to paste")?;
+        // The correction must exist even when an override is supplied:
+        // it proves a capture is in flight and guards the paste target
+        // freeze below against a paste with nothing behind it.
+        if inner.corrected.is_none() {
+            return Err("No correction available to paste".to_string());
+        }
         // Freeze the target now: a capture arriving during the feedback
         // beat must not redirect this pending paste.
         inner.paste_target = inner.target_window;
-        corrected
+        match edited {
+            // An empty edit would silently delete the selection on paste —
+            // refuse it while the popup can still show the reason.
+            Some(text) if text.trim().is_empty() => {
+                return Err("Nothing to paste — the edit is empty".to_string());
+            }
+            Some(text) => text,
+            None => inner.corrected.clone().unwrap_or_default(),
+        }
     };
 
     write_clipboard_text(&corrected)

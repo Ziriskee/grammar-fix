@@ -45,7 +45,7 @@ Feature/phase tracking. The full capability inventory (FEATURES.md) is written a
 
 ### Phase 7 — Post-MVP (gated on daily-use verdict)
 - [ ] N14 — Auto-update (⚠️ needs 6.3 packaging; likely needs N16 signing pulled forward — Tauri updater requires signed artifacts)
-- [ ] N11 — Edit correction before pasting
+- [x] N11 — Edit correction before pasting
 - [ ] N12 — Paste history / undo last correction
 - [ ] 7.1 — Caret-aware real-time dropdown (original Grammarly-style vision)
 - [ ] 7.2 — Multi-language support

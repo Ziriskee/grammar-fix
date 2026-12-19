@@ -51,7 +51,7 @@ In detail:
 
 1. **Capture** — you press the global hotkey. grammar-fix synthesizes <kbd>Ctrl</kbd>+<kbd>C</kbd> to copy whatever you have selected, then **immediately restores your previous clipboard contents** — the captured text never lingers on your clipboard.
 2. **Check** — the text is sent over HTTPS to [LanguageTool](https://languagetool.org) for grammar, spelling, and style analysis — by default the public API with `en-US` at picky level; the endpoint, language, and severity are all configurable in Settings.
-3. **Review** — a popup appears near your mouse cursor: your original text struck through, the corrected text with every changed or inserted word highlighted in green. Changed your mind? Dismiss it with <kbd>Esc</kbd>, a click elsewhere, or let it time out.
+3. **Review** — a popup appears near your mouse cursor: your original text struck through, the corrected text with every changed or inserted word highlighted in green. Changed your mind? Dismiss it with <kbd>Esc</kbd>, a click elsewhere, or let it time out. Prefer your own wording? Click the correction (or <kbd>Shift</kbd>+<kbd>Tab</kbd> then <kbd>Enter</kbd>) to edit it in place — the next <kbd>Enter</kbd> pastes your version.
 4. **Paste** — **Paste Correction** returns focus to the app you selected from and sends <kbd>Ctrl</kbd>+<kbd>V</kbd>, so the fix lands exactly where your selection was.
 
 The app lives in the **system tray**: closing the Settings window hides it instead of quitting, the hotkey keeps working, and the tray menu gives you *Open Settings* and *Quit*.
@@ -109,8 +109,8 @@ npm run tauri build
 1. Select some text in any application.
 2. Press the hotkey.
 3. Wait for the popup (usually under a second, depending on your connection).
-   - **Paste Correction** — pastes the corrected text into your original app.
-   - **Dismiss** — <kbd>Esc</kbd>, click away, or just wait; nothing is pasted and nothing is kept.
+   - **Paste Correction** — pastes the corrected text (or your edit of it) into your original app.
+   - **Dismiss** — <kbd>Esc</kbd> (twice if you're editing), click away, or just wait; nothing is pasted and nothing is kept.
 4. If nothing was selected or the check failed, the popup explains why, then disappears on its own.
 
 ### ⚙️ Settings
