@@ -36,10 +36,10 @@ Feature/phase tracking. The full capability inventory (FEATURES.md) is written a
 - [x] N2 — Severity setting (picky ↔ standard; removes hard-coded `level: "picky"`)
 - [x] N3 — Language quick-select (en-US/en-GB/…)
 - [x] 6.2 — Windows-only `cfg` gating (cross-platform prep)
-- [ ] 6.3 — Release packaging (MSI/NSIS)
-- [ ] N4 — Enter-to-paste (popup focuses button; keyboard-only flow; removes focus flash)
-- [ ] N6 — Per-monitor DPI popup positioning fix
-- [ ] N13 — Visual feedback after paste
+- [x] 6.3 — Release packaging (MSI/NSIS)
+- [x] N4 — Enter-to-paste (popup focuses button; keyboard-only flow; removes focus flash)
+- [x] N6 — Per-monitor DPI popup positioning fix
+- [x] N13 — Visual feedback after paste
 
 **Done when:** engine is swappable, settings cover key/endpoint/severity/language, installer exists.
 

@@ -94,7 +94,7 @@ To produce a distributable build:
 npm run tauri build
 ```
 
-> 📦 Prebuilt installers (MSI/NSIS) are planned for a future release — see the [roadmap](#-roadmap). Until then, build from source.
+> 📦 `npm run tauri build` produces installers (`grammar-fix_0.1.0_x64_en-US.msi` / `grammar-fix_0.1.0_x64-setup.exe`). Prebuilt downloads are planned for a future release — see the [roadmap](#-roadmap).
 
 ## 🕹️ Using grammar-fix
 
@@ -206,8 +206,8 @@ Every push and pull request runs [CI](.github/workflows/ci.yml):
 |---|---|
 | 0–4 — Hotkey capture, settings, LanguageTool, popup, polish | ✅ Done |
 | 5 — Tray, autostart, close-to-tray, CI, license, README, diff highlight | ✅ Done |
-| 6 — Provider abstraction, API-key/severity/language settings, installers, Enter-to-paste, DPI | ⏳ Next |
-| 7 — Auto-update, edit-before-paste, undo, caret dropdown, multi-language | 🔜 Planned |
+| 6 — Provider abstraction, API-key/severity/language settings, installers, Enter-to-paste, DPI | ✅ Done |
+| 7 — Auto-update, edit-before-paste, undo, caret dropdown, multi-language, spelling picker, whole-text rewrite | 🔜 Planned |
 | 8 — Dark theme | 🔜 Planned |
 
 Full details in [ROADMAP.md](ROADMAP.md).
