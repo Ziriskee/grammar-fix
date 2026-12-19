@@ -103,6 +103,7 @@ npm run tauri build
 | **Default hotkey** | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>F</kbd> *(changeable in Settings)* |
 | **Auto-hide** | 30 s for a correction popup, 8 s for an error |
 | **Dismiss** | <kbd>Esc</kbd> · click another window · timeout |
+| **Edit correction** | ✎ click the correction, or <kbd>Shift</kbd>+<kbd>Tab</kbd> → <kbd>Enter</kbd>; <kbd>Enter</kbd> pastes your edit, <kbd>Esc</kbd> backs out |
 
 **The flow:**
 
@@ -110,6 +111,7 @@ npm run tauri build
 2. Press the hotkey.
 3. Wait for the popup (usually under a second, depending on your connection).
    - **Paste Correction** — pastes the corrected text (or your edit of it) into your original app.
+   - **Edit correction** — click the ✎ on the correction (or <kbd>Shift</kbd>+<kbd>Tab</kbd> → <kbd>Enter</kbd>), type your own wording, then <kbd>Enter</kbd> to paste it; <kbd>Esc</kbd> returns to the normal view.
    - **Dismiss** — <kbd>Esc</kbd> (twice if you're editing), click away, or just wait; nothing is pasted and nothing is kept.
 4. If nothing was selected or the check failed, the popup explains why, then disappears on its own.
 
